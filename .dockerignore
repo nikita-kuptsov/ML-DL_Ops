@@ -1,0 +1,16 @@
+.git/
+.env*
+secretkeys.py
+secrets.py
+.venv/
+venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+*.ipynb
+data/
+*.pkl
+.DS_Store
+*.log
+.vscode/
+prepare_env.py
