@@ -1,0 +1,28 @@
+services:
+  train:
+    build:
+      context: .
+      dockerfile: Dockerfile.train
+    env_file:
+      - .env
+    environment:
+      MODEL_DIR: /dir_for_docker_volume_1
+    volumes:
+      - docker_volume_1:/dir_for_docker_volume_1
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    environment:
+      MODEL_DIR: /dir_for_docker_volume_1
+    ports:
+      - "8000:8000"
+    volumes:
+      - docker_volume_1:/dir_for_docker_volume_1:ro
+    depends_on:
+      train:
+        condition: service_completed_successfully
+
+volumes:
+  docker_volume_1:
