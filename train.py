@@ -1,3 +1,5 @@
+"""Подготовка новых снимков Airbnb, полный Pipeline и контейнерное обучение."""
+
 import logging
 import os
 import pickle
@@ -11,12 +13,19 @@ from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import root_mean_squared_error
-from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.utils.validation import check_is_fitted
 
 SEED = 42
+DEFAULT_S3_BUCKET = "mlops26-course-bucket"
+DEFAULT_S3_KEY = "prepared/listings.csv"
+DEFAULT_S3_ENDPOINT = "https://storage.yandexcloud.net"
+DATE_TO_GROUP = {
+    "2026-09-17": "train",
+    "2026-06-19": "valid",
+    "2026-03-21": "test",
+}
 CAT_COLUMNS = ["neighbourhood_cleansed", "property_type", "room_type"]
 BASE_COLUMNS = [
     "latitude", "longitude", "accommodates", "bathrooms",
@@ -26,6 +35,81 @@ NUM_COLUMNS = [column for column in BASE_COLUMNS if column not in CAT_COLUMNS] +
     "distance_to_center_km", "bathrooms_per_guest", "bedrooms_per_guest",
     "beds_per_guest", "is_studio", "is_entire_home", "log_minimum_nights",
 ]
+FOREST_PARAMS = {
+    "n_estimators": 200,
+    "max_depth": None,
+    "min_samples_leaf": 8,
+    "max_features": 0.7,
+    "random_state": SEED,
+    "n_jobs": 1,
+}
+
+
+def load_data():
+    """По умолчанию читаем S3; локальная копия включается явно."""
+    if os.getenv("MLOPS_USE_LOCAL_COPY", "0") == "1":
+        path = Path(os.getenv("LOCAL_DATA_PATH", "data/train.csv"))
+        logging.info("источник данных: локальная копия %s", path)
+        return pd.read_csv(path, dtype={"listing_id": "string"})
+
+    if not os.getenv("AWS_ACCESS_KEY_ID") or not os.getenv("AWS_SECRET_ACCESS_KEY"):
+        raise RuntimeError("Задайте AWS_ACCESS_KEY_ID и AWS_SECRET_ACCESS_KEY в окружении")
+    bucket = os.getenv("S3_BUCKET", DEFAULT_S3_BUCKET)
+    key = os.getenv("S3_KEY", DEFAULT_S3_KEY)
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=os.getenv("S3_ENDPOINT_URL", DEFAULT_S3_ENDPOINT),
+        region_name="ru-central1",
+        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
+        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
+    )
+    response = s3.get_object(Bucket=bucket, Key=key)
+    with response["Body"] as body:
+        return pd.read_csv(body, dtype={"listing_id": "string"})
+
+
+def prepare_data(frame):
+    """Повторяет выбор строк из новой версии 01_training.ipynb."""
+    required = BASE_COLUMNS + ["price", "listing_id", "snapshot_date"]
+    missing = sorted(set(required) - set(frame.columns))
+    if missing:
+        raise ValueError(f"В исходной таблице нет колонок: {missing}")
+    data = frame[required].copy()
+    if data[["listing_id", "snapshot_date"]].isna().any().any():
+        raise ValueError("listing_id и snapshot_date должны быть заполнены")
+    dates = pd.to_datetime(data["snapshot_date"], format="%Y-%m-%d", errors="raise")
+    if not data["snapshot_date"].eq(dates.dt.strftime("%Y-%m-%d")).all():
+        raise ValueError("snapshot_date должен иметь формат YYYY-MM-DD")
+
+    data = data.drop_duplicates().reset_index(drop=True)
+    if data.duplicated(["listing_id", "snapshot_date"]).any():
+        raise ValueError("У одной пары listing_id + snapshot_date различаются значения полей")
+    data = data.sort_values("snapshot_date").drop_duplicates("listing_id", keep="last").reset_index(drop=True)
+    data["group"] = data["snapshot_date"].map(DATE_TO_GROUP)
+    if data["group"].isna().any():
+        unknown = sorted(data.loc[data["group"].isna(), "snapshot_date"].unique())
+        raise ValueError(f"Для дат снимков не задана группа: {unknown}")
+
+    # Как в исследовательском ноутбуке, после удаления ID/даты убираем
+    # совпадения всех оставшихся полей, включая price и group.
+    data = data[BASE_COLUMNS + ["price", "group"]].drop_duplicates().reset_index(drop=True)
+    data = data.astype({"bedrooms": "Int64", "beds": "Int64"})
+    if not np.isfinite(data["price"]).all() or data["price"].le(0).any():
+        raise ValueError("Цена должна быть положительным конечным числом")
+    if data["accommodates"].isna().any() or data["accommodates"].le(0).any():
+        raise ValueError("accommodates должен быть положительным")
+    return data
+
+
+def split_data(data):
+    """Группа нужна только для разбиения и не передаётся модели."""
+    parts = tuple(
+        data.loc[data["group"].eq(group)].drop(columns="group").copy()
+        for group in ["train", "valid", "test"]
+    )
+    if any(part.empty for part in parts):
+        raise ValueError("Пустой train/valid/test: проверьте источник listings.csv и даты снимков")
+    return parts
 
 
 class GroupModeImputer(TransformerMixin, BaseEstimator):
@@ -85,64 +169,34 @@ def make_pipeline():
         ("fill_missing", GroupModeImputer()),
         ("add_features", AddFeatures()),
         ("preprocessing", preprocessing),
-        ("model", RandomForestRegressor(
-            n_estimators=200, max_depth=None, min_samples_leaf=1,
-            max_features=1.0, random_state=SEED, n_jobs=1,
-        )),
+        ("model", RandomForestRegressor(**FOREST_PARAMS)),
     ])
 
 
 def main():
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s | %(message)s",
-        datefmt="%H:%M:%S", stream=sys.stdout,
-    )
-    np.random.seed(SEED)
-    if not os.getenv("AWS_ACCESS_KEY_ID") or not os.getenv("AWS_SECRET_ACCESS_KEY"):
-        raise RuntimeError("Заполните AWS_ACCESS_KEY_ID и AWS_SECRET_ACCESS_KEY в .env")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s", datefmt="%H:%M:%S", stream=sys.stdout)
+    raw_data = load_data()
+    logging.info("датасет прочитан: %s строк, %s колонок", *raw_data.shape)
+    data = prepare_data(raw_data)
+    train, valid, test = split_data(data)
+    X_train, y_train = train[BASE_COLUMNS], train["price"]
+    X_valid, y_valid = valid[BASE_COLUMNS], valid["price"]
+    X_test, y_test = test[BASE_COLUMNS], test["price"]
 
-    # читаем исходный csv из s3
-    s3 = boto3.client(
-        "s3",
-        endpoint_url=os.getenv("S3_ENDPOINT_URL", "https://storage.yandexcloud.net"),
-        region_name="ru-central1",
-        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
-        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
-    )
-    response = s3.get_object(
-        Bucket=os.getenv("S3_BUCKET", "mlops26-course-bucket"),
-        Key=os.getenv("S3_KEY", "prepared/train.csv"),
-    )
-    with response["Body"] as body:
-        data = pd.read_csv(body, dtype={"listing_id": "string"})
-    logging.info("датасет прочитан: %s строк, %s колонок", *data.shape)
-
-    # сохраняем подготовку и разбиение из ноутбука
-    data = data.drop_duplicates(subset=BASE_COLUMNS + ["price"]).reset_index(drop=True)
-    train, remaining = train_test_split(data, test_size=0.4, random_state=SEED)
-    valid, test = train_test_split(remaining, test_size=0.5, random_state=SEED)
-    X_train, y_train = train.drop(columns="price"), train["price"]
-    X_valid, y_valid = valid.drop(columns="price"), valid["price"]
-    X_test, y_test = test.drop(columns="price"), test["price"]
-
-    # сначала обучаем предобработку только на train
     pipeline = make_pipeline()
     prepared_train = pipeline[:-1].fit_transform(X_train, y_train)
     logging.info(
         "данные предобработаны: train=%s, valid=%s, test=%s, признаков после кодирования=%s",
         len(train), len(valid), len(test), prepared_train.shape[1],
     )
-
-    # обучаем выбранный лес
     model = pipeline.named_steps["model"]
     model_name = type(model).__name__
     logging.info("старт обучения: %s", model_name)
     model.fit(prepared_train, y_train)
     valid_rmse = root_mean_squared_error(y_valid, pipeline.predict(X_valid))
     test_rmse = root_mean_squared_error(y_test, pipeline.predict(X_test))
-    logging.info("качество %s: RMSE valid=%.2f, RMSE test=%.2f", model_name, valid_rmse, test_rmse)
+    logging.info("качество %s: RMSE valid=%.6f, RMSE test=%.6f", model_name, valid_rmse, test_rmse)
 
-    # сохраняем весь pipeline в подключённую папку
     model_dir = Path(os.getenv("MODEL_DIR", "/dir_for_docker_volume_1"))
     model_dir.mkdir(parents=True, exist_ok=True)
     model_path = model_dir / "model.pkl"
@@ -152,7 +206,7 @@ def main():
 
 
 if __name__ == "__main__":
-    # имя модуля train нужно для загрузки pickle в другом процессе
+    # Стабильное имя train нужно для загрузки пользовательских классов из pickle.
     from train import main
 
     main()
