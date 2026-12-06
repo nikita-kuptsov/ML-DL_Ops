@@ -7,6 +7,7 @@ services:
       - .env
     environment:
       MODEL_DIR: /dir_for_docker_volume_1
+      S3_KEY: ${S3_KEY:-prepared/listings.csv}
     volumes:
       - docker_volume_1:/dir_for_docker_volume_1
 

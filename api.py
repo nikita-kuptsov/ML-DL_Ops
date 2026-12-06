@@ -7,6 +7,7 @@ from pathlib import Path
 import pandas as pd
 from fastapi import FastAPI, Request
 from pydantic import BaseModel, ConfigDict, Field
+from sklearn.pipeline import Pipeline
 
 from train import BASE_COLUMNS, CAT_COLUMNS
 
@@ -32,6 +33,9 @@ async def lifespan(app):
     model_path = Path(os.getenv("MODEL_DIR", "/dir_for_docker_volume_1")) / "model.pkl"
     with model_path.open("rb") as file:
         app.state.pipeline = pickle.load(file)
+    expected_steps = {"fill_missing", "add_features", "preprocessing", "model"}
+    if not isinstance(app.state.pipeline, Pipeline) or not expected_steps.issubset(app.state.pipeline.named_steps):
+        raise RuntimeError("model.pkl должен содержать полный Pipeline; выполните train.py или 02_pipeline.ipynb")
     logging.getLogger("uvicorn.error").info("Pipeline загружен из %s", model_path)
     yield
 
