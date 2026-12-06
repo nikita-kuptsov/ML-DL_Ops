@@ -2,7 +2,7 @@
 
 Регрессия цены объявления Inside Airbnb для Лондона. Проект ДЗ1 включает исследовательский ноутбук, полный sklearn Pipeline, контейнер обучения и FastAPI с общим Docker volume.
 
-## Новая версия данных
+## Источник данных
 
 - Endpoint: `https://storage.yandexcloud.net`
 - Bucket: `mlops26-course-bucket`
