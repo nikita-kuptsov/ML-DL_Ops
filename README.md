@@ -42,6 +42,7 @@
 | requirements-mlflow.txt | Зависимости общих функций и MLflow |
 | requirements-test.txt | pytest, httpx и зависимости API/Pipeline |
 | tests/, pytest.ini | Локальные тесты и настройки их запуска |
+| .github/workflows/tests.yml | Автоматический запуск pytest при push и pull_request |
 | `Dockerfile.train`, `Dockerfile.api` | Два отдельных образа |
 | `compose.yaml` | train → api, общий `docker_volume_1` |
 | `.env.example` | Шаблон переменных без значений ключей доступа |
@@ -296,3 +297,26 @@ pytest.ini задаёт папку tests и импорт модулей из к�
 
 Текущий набор содержит 35 проверок
 Проверены обычный запуск и отдельная чистая копия с новым окружением без .env, secretkeys.py, датасета, model.pkl и MLflow: 35 passed
+
+## CI — GitHub Actions, ДЗ2, часть 3
+
+Workflow .github/workflows/tests.yml автоматически запускается при push и pull_request
+GitHub поднимает Ubuntu, получает код репозитория, устанавливает Python 3.11 и зависимости из requirements-test.txt, затем выполняет pytest
+Кеш pip учитывает requirements.txt, requirements-api.txt и requirements-test.txt
+
+CI использует те же 35 тестов из папки tests
+Ключи S3, .env, локальный датасет, готовая модель, Docker и MLflow-сервер для этого не нужны
+
+После коммита и push открыть вкладку Actions в репозитории и выбрать workflow Python tests
+Успешный запуск отмечается зелёной галочкой, в шаге Run pytest ожидаем 35 passed
+В Pull Request эта же проверка отображается в списке checks
+Если установка зависимостей или тесты завершаются ошибкой, workflow становится красным, подробности видны в логах соответствующего шага
+
+Локальная проверка использует ту же команду:
+
+```bash
+python -m pip install -r requirements-test.txt
+pytest
+```
+
+Для выполнения пункта задания нужен успешный запуск на GitHub после отправки workflow в репозиторий
